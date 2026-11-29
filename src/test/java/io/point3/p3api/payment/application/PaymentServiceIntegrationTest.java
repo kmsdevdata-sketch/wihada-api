@@ -79,6 +79,8 @@ import io.point3.p3api.user.domain.entity.User;
 import io.point3.p3api.user.domain.type.SignupProvider;
 import io.point3.p3api.user.domain.type.UserRole;
 import io.point3.p3api.user.infrastructure.persistence.UserJpaRepository;
+import jakarta.persistence.EntityManager;
+import jakarta.persistence.EntityManagerFactory;
 import java.sql.Timestamp;
 import java.time.DayOfWeek;
 import java.time.Duration;
@@ -87,8 +89,10 @@ import java.time.LocalDate;
 import java.time.LocalTime;
 import java.time.ZoneId;
 import java.time.temporal.TemporalAdjusters;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -107,10 +111,12 @@ import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Primary;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.orm.jpa.EntityManagerHolder;
 import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 @TestPropertySource(
     properties = {
@@ -197,6 +203,9 @@ class PaymentServiceIntegrationTest extends IntegrationTestSupport {
 
   @Autowired
   private ObjectMapper objectMapper;
+
+  @Autowired
+  private EntityManagerFactory entityManagerFactory;
 
   @Autowired
   private FakePoint3PaymentPort point3PaymentPort;
@@ -688,6 +697,76 @@ class PaymentServiceIntegrationTest extends IntegrationTestSupport {
   }
 
   @Test
+  @DisplayName("요청 범위 EntityManager를 공유해도 결과 확인 중 결제의 동시 승인은 후처리를 한 번만 실행한다")
+  void reconcilesConcurrentNeedsConfirmationWithRequestScopedEntityManager() throws Exception {
+    Fixture fixture = prepareFixture("payment-concurrent-reconcile");
+    SendOrderConfirmationResult confirmation = sendConfirmation(fixture);
+    orderConfirmationStateService.markBuyerViewed(
+        fixture.inquiry().getId(),
+        confirmation.orderConfirmation().id(),
+        fixture.buyer().getId());
+    PaymentPreparationResult prepared = paymentPrepareUseCase.prepare(PreparePaymentCommand.of(
+        fixture.inquiry().getId(),
+        confirmation.orderConfirmation().id(),
+        fixture.buyer().getId()));
+    point3PaymentPort.nextCaptureStatus(Point3CaptureResult.Status.PROCESSING);
+    PaymentCaptureResult pending = paymentCaptureUseCase.capture(CapturePaymentCommand.of(
+        prepared.paymentAttemptId(), fixture.buyer().getId(), prepared.sessionId(), "payer-new"));
+    assertEquals(PaymentAttemptStatus.NEEDS_CONFIRMATION, pending.status());
+
+    int requests = 5;
+    point3PaymentPort.nextSessionStatus(Point3CaptureResult.Status.CAPTURED);
+    point3PaymentPort.blockSessionLookups(requests);
+    ExecutorService executorService = Executors.newFixedThreadPool(requests);
+
+    try {
+      List<Future<PaymentCaptureResult>> futures = new ArrayList<>();
+      for (int i = 0; i < requests; i++) {
+        futures.add(executorService.submit(() -> withRequestScopedEntityManager(
+            () -> paymentCaptureUseCase.capture(CapturePaymentCommand.of(
+                prepared.paymentAttemptId(),
+                fixture.buyer().getId(),
+                prepared.sessionId(),
+                "payer-new")))));
+      }
+      // 모든 요청이 NEEDS_CONFIRMATION 상태의 엔티티를 1차 캐시에 올린 뒤 세션 조회를 마치게 한다.
+      assertTrue(point3PaymentPort.awaitSessionLookupsStarted());
+      point3PaymentPort.releaseSessionLookups();
+
+      for (Future<PaymentCaptureResult> future : futures) {
+        assertEquals(
+            PaymentAttemptStatus.SUCCEEDED, future.get(10, TimeUnit.SECONDS).status());
+      }
+      Order order =
+          orderJpaRepository.findByPaymentAttemptId(prepared.paymentAttemptId()).orElseThrow();
+
+      assertEquals(1, point3PaymentPort.captureCount());
+      assertEquals(requests, point3PaymentPort.sessionQueryCount());
+      assertEquals(
+          1, orderStatusHistoryPersistencePort.findAllByOrderId(order.getId()).size());
+      assertEquals(1, paymentCompletedNotificationCount(fixture.buyer().getId()));
+      assertEquals(1, paymentCompletedNotificationCount(fixture.seller().getId()));
+      assertEquals(1, paymentCompletedTimelineCount(fixture.inquiry().getId(), order.getId()));
+    } finally {
+      point3PaymentPort.releaseSessionLookups();
+      executorService.shutdownNow();
+    }
+  }
+
+  /** OpenEntityManagerInView처럼 한 요청 동안 같은 EntityManager를 스레드에 묶는다. */
+  private <T> T withRequestScopedEntityManager(Callable<T> action) throws Exception {
+    EntityManager entityManager = entityManagerFactory.createEntityManager();
+    TransactionSynchronizationManager.bindResource(
+        entityManagerFactory, new EntityManagerHolder(entityManager));
+    try {
+      return action.call();
+    } finally {
+      TransactionSynchronizationManager.unbindResource(entityManagerFactory);
+      entityManager.close();
+    }
+  }
+
+  @Test
   @Transactional(propagation = Propagation.NOT_SUPPORTED)
   @DisplayName("외부 승인 후 내부 처리 실패 시 재승인 없이 세션 조회로 복구한다")
   void retriesCaptureAfterConcurrentInternalRollback() throws Exception {
@@ -704,11 +783,13 @@ class PaymentServiceIntegrationTest extends IntegrationTestSupport {
 
     AtomicBoolean failOnce = new AtomicBoolean(true);
     doAnswer(invocation -> {
-      if (failOnce.compareAndSet(true, false)) {
-        throw new IllegalStateException("simulated failure after external capture");
-      }
-      return invocation.callRealMethod();
-    }).when(orderStatusHistoryPersistencePort).save(any());
+          if (failOnce.compareAndSet(true, false)) {
+            throw new IllegalStateException("simulated failure after external capture");
+          }
+          return invocation.callRealMethod();
+        })
+        .when(orderStatusHistoryPersistencePort)
+        .save(any());
 
     point3PaymentPort.blockCapture();
     ExecutorService executorService = Executors.newFixedThreadPool(2);
@@ -738,12 +819,18 @@ class PaymentServiceIntegrationTest extends IntegrationTestSupport {
       ExecutionException firstFailure =
           assertThrows(ExecutionException.class, () -> first.get(10, TimeUnit.SECONDS));
       assertTrue(firstFailure.getCause() instanceof IllegalStateException);
-      assertEquals("simulated failure after external capture", firstFailure.getCause().getMessage());
+      assertEquals(
+          "simulated failure after external capture", firstFailure.getCause().getMessage());
       PaymentCaptureResult secondResult = second.get(10, TimeUnit.SECONDS);
       assertEquals(PaymentAttemptStatus.IN_PROGRESS, secondResult.status());
-      assertEquals(PaymentAttemptStatus.IN_PROGRESS,
-          paymentAttemptJpaRepository.findById(prepared.paymentAttemptId()).orElseThrow().getStatus());
-      assertTrue(orderJpaRepository.findByPaymentAttemptId(prepared.paymentAttemptId()).isEmpty());
+      assertEquals(
+          PaymentAttemptStatus.IN_PROGRESS,
+          paymentAttemptJpaRepository
+              .findById(prepared.paymentAttemptId())
+              .orElseThrow()
+              .getStatus());
+      assertTrue(
+          orderJpaRepository.findByPaymentAttemptId(prepared.paymentAttemptId()).isEmpty());
       assertEquals(1, point3PaymentPort.captureCount());
 
       point3PaymentPort.nextSessionStatus(Point3CaptureResult.Status.CAPTURED);
@@ -757,12 +844,19 @@ class PaymentServiceIntegrationTest extends IntegrationTestSupport {
 
       assertEquals(1, point3PaymentPort.captureCount());
       assertEquals(1, point3PaymentPort.sessionQueryCount());
-      assertEquals(PaymentAttemptStatus.SUCCEEDED,
-          paymentAttemptJpaRepository.findById(prepared.paymentAttemptId()).orElseThrow().getStatus());
-      assertEquals(1, orderJpaRepository
-          .findAllByBuyerUserIdOrderByCreatedAtDesc(fixture.buyer().getId())
-          .size());
-      assertEquals(1, orderStatusHistoryPersistencePort.findAllByOrderId(order.getId()).size());
+      assertEquals(
+          PaymentAttemptStatus.SUCCEEDED,
+          paymentAttemptJpaRepository
+              .findById(prepared.paymentAttemptId())
+              .orElseThrow()
+              .getStatus());
+      assertEquals(
+          1,
+          orderJpaRepository
+              .findAllByBuyerUserIdOrderByCreatedAtDesc(fixture.buyer().getId())
+              .size());
+      assertEquals(
+          1, orderStatusHistoryPersistencePort.findAllByOrderId(order.getId()).size());
       assertEquals(1, paymentCompletedNotificationCount(fixture.buyer().getId()));
       assertEquals(1, paymentCompletedNotificationCount(fixture.seller().getId()));
       assertEquals(1, paymentCompletedTimelineCount(fixture.inquiry().getId(), order.getId()));
@@ -962,6 +1056,8 @@ class PaymentServiceIntegrationTest extends IntegrationTestSupport {
     private final AtomicBoolean failNextSessionLookup = new AtomicBoolean();
     private volatile CountDownLatch captureStarted;
     private volatile CountDownLatch captureRelease;
+    private volatile CountDownLatch sessionLookupStarted;
+    private volatile CountDownLatch sessionLookupRelease;
     private volatile Point3CaptureResult.Status nextCaptureStatus =
         Point3CaptureResult.Status.CAPTURED;
     private volatile Point3CaptureResult.Status nextSessionStatus =
@@ -1002,6 +1098,17 @@ class PaymentServiceIntegrationTest extends IntegrationTestSupport {
     @Override
     public Point3CaptureResult getSession(String sessionId) {
       sessionQueryCount.incrementAndGet();
+      CountDownLatch started = sessionLookupStarted;
+      CountDownLatch release = sessionLookupRelease;
+      if (started != null && release != null) {
+        started.countDown();
+        try {
+          release.await();
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+          throw new Point3PaymentException("POINT3_SESSION_GET_INTERRUPTED", e.getMessage());
+        }
+      }
       if (failNextSessionLookup.compareAndSet(true, false)) {
         throw new Point3PaymentException("POINT3_SESSION_GET_FAILED", "session lookup failed");
       }
@@ -1055,6 +1162,21 @@ class PaymentServiceIntegrationTest extends IntegrationTestSupport {
       }
     }
 
+    void blockSessionLookups(int expectedLookups) {
+      sessionLookupStarted = new CountDownLatch(expectedLookups);
+      sessionLookupRelease = new CountDownLatch(1);
+    }
+
+    boolean awaitSessionLookupsStarted() throws InterruptedException {
+      return sessionLookupStarted.await(5, TimeUnit.SECONDS);
+    }
+
+    void releaseSessionLookups() {
+      if (sessionLookupRelease != null) {
+        sessionLookupRelease.countDown();
+      }
+    }
+
     long lastAmount() {
       return lastAmount.get();
     }
@@ -1084,6 +1206,8 @@ class PaymentServiceIntegrationTest extends IntegrationTestSupport {
       failNextSessionLookup.set(false);
       captureStarted = null;
       captureRelease = null;
+      sessionLookupStarted = null;
+      sessionLookupRelease = null;
       nextCaptureStatus = Point3CaptureResult.Status.CAPTURED;
       nextSessionStatus = Point3CaptureResult.Status.PROCESSING;
     }
