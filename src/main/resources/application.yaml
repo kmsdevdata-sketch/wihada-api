@@ -12,6 +12,11 @@ spring:
     username: ${POSTGRES_USER:p3}
     password: ${POSTGRES_PASSWORD:p3}
 
+  jpa:
+    # 요청 단위 EntityManager 공유를 끈다. 켜 두면 결제 capture의 분리된 트랜잭션이
+    # 1차 캐시의 오래된 엔티티를 재사용하고, 요청이 끝날 때까지 커넥션을 점유한다.
+    open-in-view: false
+
   data:
     redis:
       host: ${REDIS_HOST:localhost}

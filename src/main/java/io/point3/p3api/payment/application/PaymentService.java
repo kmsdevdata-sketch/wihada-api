@@ -135,7 +135,8 @@ public class PaymentService implements PaymentPrepareUseCase, PaymentCaptureUseC
   @Scheduled(fixedDelay = 60_000)
   public void reconcileStalePayments() {
     Instant cutoff = Instant.now(clock).minus(RECOVERY_DELAY);
-    for (UUID paymentAttemptId : paymentAttemptPersistencePort.findRecoverableIdsBefore(cutoff, 100)) {
+    for (UUID paymentAttemptId :
+        paymentAttemptPersistencePort.findRecoverableIdsBefore(cutoff, 100)) {
       try {
         recoverPayment(paymentAttemptId);
       } catch (Exception e) {
@@ -206,9 +207,8 @@ public class PaymentService implements PaymentPrepareUseCase, PaymentCaptureUseC
       return currentResult(paymentAttempt).result();
     }
     paymentAttempt.markReconciliationChecked(Instant.now(clock));
-    String payerId = isBlank(paymentAttempt.getPayerId())
-        ? requestedPayerId
-        : paymentAttempt.getPayerId();
+    String payerId =
+        isBlank(paymentAttempt.getPayerId()) ? requestedPayerId : paymentAttempt.getPayerId();
     return applyCaptureResult(paymentAttempt, payerId, providerResult);
   }
 
@@ -373,6 +373,18 @@ public class PaymentService implements PaymentPrepareUseCase, PaymentCaptureUseC
   private PaymentCaptureResult completePayment(PaymentAttempt paymentAttempt, String payerId) {
     Instant completedAt = Instant.now(clock);
 
+    // 주문이 이미 있으면 완료 후처리(이력·알림·타임라인)가 한 번 실행된 것이다. 다시 실행하지 않는다.
+    Optional<Order> existingOrder =
+        orderPersistencePort.findByPaymentAttemptId(paymentAttempt.getId());
+    if (existingOrder.isPresent()) {
+      log.warn(
+          "Payment already completed; skipping post-processing. paymentAttemptId={} ,status={}",
+          paymentAttempt.getId(),
+          paymentAttempt.getStatus());
+      paymentAttempt.succeed(payerId, completedAt);
+      return PaymentCaptureResult.of(paymentAttempt, existingOrder.get().getId());
+    }
+
     OrderConfirmation confirmation = orderConfirmationPersistencePort
         .findById(paymentAttempt.getConfirmationId())
         .orElseThrow(
@@ -392,20 +404,18 @@ public class PaymentService implements PaymentPrepareUseCase, PaymentCaptureUseC
     String startReferenceAssets = orderStartReferenceAssetService.createOrderReferenceAssetSnapshot(
         confirmation.getInquiryId());
 
-    Order order = orderPersistencePort
-        .findByPaymentAttemptId(paymentAttempt.getId())
-        .orElseGet(() -> orderPersistencePort.save(Order.create(
-            inquiry.getStoreId(),
-            paymentAttempt.getPayerUserId(),
-            confirmation.getInquiryId(),
-            confirmation.getId(),
-            paymentAttempt.getId(),
-            createOrderNumber(paymentAttempt),
-            confirmation.getMenuName(),
-            confirmation.getOptionSummary(),
-            startReferenceAssets,
-            paymentAttempt.getAmount(),
-            confirmation.getPickupAt())));
+    Order order = orderPersistencePort.save(Order.create(
+        inquiry.getStoreId(),
+        paymentAttempt.getPayerUserId(),
+        confirmation.getInquiryId(),
+        confirmation.getId(),
+        paymentAttempt.getId(),
+        createOrderNumber(paymentAttempt),
+        confirmation.getMenuName(),
+        confirmation.getOptionSummary(),
+        startReferenceAssets,
+        paymentAttempt.getAmount(),
+        confirmation.getPickupAt()));
     orderStatusHistoryPersistencePort.save(OrderStatusHistory.create(
         order.getId(),
         null,
